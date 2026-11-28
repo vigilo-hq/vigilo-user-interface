@@ -448,7 +448,7 @@ export default function DashboardPage() {
       ? "denied"
       : !coords
       ? "locating"
-      : selectedCamId
+      : cameras.length > 0 && selectedCamId && cameras.some((c) => c.cam_id === selectedCamId)
       ? "matched"
       : "out_of_range";
 
