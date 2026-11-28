@@ -15,6 +15,7 @@ export interface PlaybackUrls {
 export interface NearestCameraData {
   matched: boolean;
   distance_meters?: number;
+  radius_meters?: number;
   hysteresis_retained?: boolean;
   cam_id?: string;
   edge_node_id?: string;
@@ -34,6 +35,7 @@ export interface NearestCameraData {
   dense_clusters_count?: number;
   gatherings_count?: number;
   updated_at?: string;
+  stream_token?: string;
   stream_path?: string;
   stream_url?: string;
   mjpeg_url?: string;
@@ -41,15 +43,23 @@ export interface NearestCameraData {
   detail?: string;
 }
 
-export function useNearestCamera(coords: Coordinates | null, pollIntervalMs: number = 2500) {
+export const DEFAULT_GEO_RADIUS_METERS =
+  Number(process.env.NEXT_PUBLIC_GEO_RADIUS_METERS) || 500;
+
+export function useNearestCamera(
+  coords: Coordinates | null,
+  pollIntervalMs: number = 2500,
+  radiusMeters: number = DEFAULT_GEO_RADIUS_METERS
+) {
   const [data, setData] = useState<NearestCameraData | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(false);
+  const [isOutOfRange, setIsOutOfRange] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
 
   const currentCamIdRef = useRef<string | null>(null);
   const isFetchingRef = useRef<boolean>(false);
 
-  // Fetch nearest camera from Geo Server API
+  // Fetch nearest camera from Geo Server API within the enforced geofence radius
   const fetchNearestCamera = useCallback(async () => {
     if (!coords) return;
     if (isFetchingRef.current) return;
@@ -59,6 +69,7 @@ export function useNearestCamera(coords: Coordinates | null, pollIntervalMs: num
       const params = new URLSearchParams({
         lat: String(coords.lat),
         lon: String(coords.lon),
+        radius_m: String(radiusMeters),
       });
 
       if (currentCamIdRef.current) {
@@ -73,6 +84,7 @@ export function useNearestCamera(coords: Coordinates | null, pollIntervalMs: num
       if (res.ok) {
         const json: NearestCameraData = await res.json();
         setData(json);
+        setIsOutOfRange(false);
         if (json.matched && json.cam_id) {
           currentCamIdRef.current = json.cam_id;
         }
@@ -80,22 +92,31 @@ export function useNearestCamera(coords: Coordinates | null, pollIntervalMs: num
       } else if (res.status === 404) {
         const errJson = await res.json().catch(() => ({}));
         setData(null);
-        setError(errJson.detail || "No active cameras available near your location");
+        currentCamIdRef.current = null;
+        setIsOutOfRange(true);
+        setError(
+          errJson.detail ||
+            `No active cameras available within ${radiusMeters}m of your location`
+        );
       } else {
+        setIsOutOfRange(false);
         setError(`Geo Server responded with status ${res.status}`);
       }
-    } catch (err: any) {
-      setError(err?.message || "Failed to query Geo Server");
+    } catch (err: unknown) {
+      setIsOutOfRange(false);
+      setError(err instanceof Error ? err.message : "Failed to query Geo Server");
     } finally {
       setIsLoading(false);
       isFetchingRef.current = false;
     }
-  }, [coords]);
+  }, [coords, radiusMeters]);
 
   // Polling loop whenever coordinates change
   useEffect(() => {
     if (!coords) {
       setData(null);
+      setIsOutOfRange(false);
+      setError(null);
       currentCamIdRef.current = null;
       return;
     }
@@ -110,31 +131,10 @@ export function useNearestCamera(coords: Coordinates | null, pollIntervalMs: num
     return () => clearInterval(interval);
   }, [coords, fetchNearestCamera, pollIntervalMs]);
 
-  // Heartbeat Loop: keeps the camera active in the Geo Server's idle stream reaper
-  useEffect(() => {
-    const camId = data?.cam_id;
-    if (!camId || !data?.matched) return;
-
-    const sendHeartbeat = async () => {
-      try {
-        await fetch(`/api/geo/cameras/${camId}/heartbeat`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-        });
-      } catch (e) {
-        console.warn("[Passenger Heartbeat Error]:", e);
-      }
-    };
-
-    sendHeartbeat();
-    const heartbeatInterval = setInterval(sendHeartbeat, 10000);
-
-    return () => clearInterval(heartbeatInterval);
-  }, [data?.cam_id, data?.matched]);
-
   return {
     cameraData: data,
     isLoading,
+    isOutOfRange,
     error,
     refresh: fetchNearestCamera,
   };

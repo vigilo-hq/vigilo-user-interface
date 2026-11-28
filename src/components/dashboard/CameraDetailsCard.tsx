@@ -101,7 +101,7 @@ export default function CameraDetailsCard({
               <span className="mt-0.5 text-xs font-mono font-medium text-cyan-300/90 truncate">
                 {stats.lat != null && stats.lon != null
                   ? `${stats.lat.toFixed(4)}°, ${stats.lon.toFixed(4)}°`
-                  : "22.8831°, 88.7621°"}
+                  : "Awaiting Lock"}
               </span>
             </div>
 

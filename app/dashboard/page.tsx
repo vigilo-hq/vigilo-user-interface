@@ -10,7 +10,10 @@ import {
   type TelemetryStats,
 } from "@/src/components/ui";
 import { usePassengerLocation } from "@/src/hooks/usePassengerLocation";
-import { useNearestCamera } from "@/src/hooks/useNearestCamera";
+import {
+  useNearestCamera,
+  DEFAULT_GEO_RADIUS_METERS,
+} from "@/src/hooks/useNearestCamera";
 
 const DEFAULT_BACKEND_URL =
   process.env.NEXT_PUBLIC_BACKEND_URL ?? "";
@@ -22,6 +25,9 @@ export interface GeoCameraSummary {
   name: string;
   zone?: string;
   station_name?: string;
+  lat?: number;
+  lon?: number;
+  distance_meters?: number;
   status?: string;
   active?: boolean;
   is_public?: boolean;
@@ -31,6 +37,7 @@ export interface GeoCameraSummary {
   people_per_megapixel?: number;
   dense_clusters_count?: number;
   gatherings_count?: number;
+  stream_token?: string;
   stream_url?: string;
   mjpeg_url?: string;
 }
@@ -47,10 +54,20 @@ export default function DashboardPage() {
   const [selectedCamId, setSelectedCamId] = useState<string | null>(null);
 
   // Live GPS Location detector
-  const { coords } = usePassengerLocation();
+  const {
+    coords,
+    permissionState,
+    error: locationError,
+    requestLocation,
+  } = usePassengerLocation();
 
-  // Dynamic Nearest Camera resolver with 15m geo-hysteresis & 10s heartbeat
-  const { cameraData: nearestCamera } = useNearestCamera(coords);
+  // Dynamic Nearest Camera resolver with 15m geo-hysteresis & enforced geofence radius
+  const {
+    cameraData: nearestCamera,
+    isOutOfRange,
+    error: nearestError,
+    refresh: refreshNearestCamera,
+  } = useNearestCamera(coords, 2500, DEFAULT_GEO_RADIUS_METERS);
 
   // Initialize autoStartCamera lazily from localStorage to prevent setState in effect
   const [autoStartCamera, setAutoStartCamera] = useState<boolean>(() => {
@@ -107,11 +124,23 @@ export default function DashboardPage() {
     });
   }, []);
 
-  // Poll telemetry metrics from Cloud Geo Server (/api/geo/cameras) with fallback to local (/stats)
+  // Poll nearby cameras strictly within user's detected GPS geofence
   const fetchTelemetry = useCallback(async () => {
+    if (!coords) {
+      setCameras([]);
+      setSelectedCamId(null);
+      setStreamConnected(false);
+      setStreamError(false);
+      return;
+    }
+
     try {
-      // 1. Try Cloud Geo Server first
-      const geoRes = await fetch("/api/geo/cameras", {
+      const params = new URLSearchParams({
+        lat: String(coords.lat),
+        lon: String(coords.lon),
+        radius_m: String(DEFAULT_GEO_RADIUS_METERS),
+      });
+      const geoRes = await fetch(`/api/geo/cameras?${params.toString()}`, {
         cache: "no-store",
         headers: { Accept: "application/json" },
       });
@@ -125,7 +154,7 @@ export default function DashboardPage() {
           const current =
             camList.find((c) => c.cam_id === selectedCamId) || camList[0];
 
-          if (!selectedCamId && current.cam_id) {
+          if (!selectedCamId || !camList.some((c) => c.cam_id === selectedCamId)) {
             setSelectedCamId(current.cam_id);
           }
 
@@ -137,7 +166,10 @@ export default function DashboardPage() {
             status: isSuspended ? "STANDBY" : (current.status || "ONLINE"),
             is_suspended: isSuspended,
             is_crowd: Boolean(current.is_crowd),
-            crowd_probability: typeof current.crowd_probability === "number" ? current.crowd_probability : 0.0,
+            crowd_probability:
+              typeof current.crowd_probability === "number"
+                ? current.crowd_probability
+                : 0.0,
             people_count: current.person_count ?? 0,
             density_per_megapixel: current.people_per_megapixel ?? 0.0,
             dense_clusters_count: current.dense_clusters_count ?? 0,
@@ -145,6 +177,11 @@ export default function DashboardPage() {
             camera_connected: isOnline,
             camera_source: current.name || current.cam_id,
             zone: current.zone || prev.zone,
+            lat: current.lat ?? null,
+            lon: current.lon ?? null,
+            user_lat: coords.lat,
+            user_lon: coords.lon,
+            distance_meters: current.distance_meters ?? prev.distance_meters,
             resolution: "1920×1080",
           }));
 
@@ -154,76 +191,66 @@ export default function DashboardPage() {
         }
       }
     } catch {
-      // Geo Server unreachable, fallback to local
+      // Geo Server unreachable
     }
 
-    // 2. Fallback to local edge server /stats
-    try {
-      const res = await fetch(`${DEFAULT_BACKEND_URL}/stats`, {
-        cache: "no-store",
-        headers: { Accept: "application/json" },
-      });
-      if (res.ok) {
-        const data = await res.json();
-        if (data && typeof data === "object") {
-          setStats((prev) => ({
-            ...prev,
-            ...data,
-            fps: typeof data.fps === "number" ? data.fps : (prev.fps ?? 0),
-            density_per_megapixel:
-              typeof data.density_per_megapixel === "number"
-                ? data.density_per_megapixel
-                : (prev.density_per_megapixel ?? 0),
-            nearest_neighbor_distance:
-              typeof data.nearest_neighbor_distance === "number"
-                ? data.nearest_neighbor_distance
-                : (prev.nearest_neighbor_distance ?? 0),
-            crowd_probability:
-              typeof data.crowd_probability === "number"
-                ? data.crowd_probability
-                : (prev.crowd_probability ?? 0),
-            people_count:
-              typeof data.people_count === "number"
-                ? data.people_count
-                : (prev.people_count ?? 0),
-            uptime_seconds:
-              typeof data.uptime_seconds === "number"
-                ? data.uptime_seconds
-                : (prev.uptime_seconds ?? 0),
-          }));
-          setStreamError(false);
-          if (data.camera_connected && !data.is_suspended) {
-            setStreamConnected(true);
-          } else if (data.is_suspended) {
-            setStreamConnected(false);
-          }
-        }
-      } else {
-        setStreamConnected(false);
-      }
-    } catch {
-      setStreamConnected(false);
-    }
-  }, [selectedCamId]);
+    // No nearby cameras within geofence (never fall back to global or local un-geofenced streams)
+    setCameras([]);
+    setSelectedCamId(null);
+    setStreamConnected(false);
+    setStats((prev) => ({
+      ...prev,
+      status: "OUT OF RANGE",
+      is_suspended: true,
+      is_crowd: false,
+      crowd_probability: 0.0,
+      people_count: 0,
+      density_per_megapixel: 0.0,
+      dense_clusters_count: 0,
+      gatherings_count: 0,
+      camera_connected: false,
+      camera_source: "No Nearby Camera",
+      lat: null,
+      lon: null,
+      user_lat: coords.lat,
+      user_lon: coords.lon,
+      distance_meters: null,
+    }));
+  }, [coords, selectedCamId]);
 
   useEffect(() => {
-    // Asynchronously trigger initial fetch without cascading render
     const initialTimer = setTimeout(() => {
       fetchTelemetry();
     }, 0);
 
-    pollIntervalRef.current = setInterval(fetchTelemetry, 750);
+    pollIntervalRef.current = setInterval(fetchTelemetry, 1500);
     return () => {
       clearTimeout(initialTimer);
       if (pollIntervalRef.current) clearInterval(pollIntervalRef.current);
     };
   }, [fetchTelemetry]);
 
-  // Automatically bind nearest camera and user coordinates to telemetry stats
+  // Bind nearest camera and user coordinates to telemetry stats (or clear if out of range)
   useEffect(() => {
-    if (!nearestCamera || !nearestCamera.matched) return;
+    if (!coords) {
+      setSelectedCamId(null);
+      setStreamConnected(false);
+      return;
+    }
 
-    if (nearestCamera.cam_id && (!selectedCamId || selectedCamId !== nearestCamera.cam_id)) {
+    if (!nearestCamera || !nearestCamera.matched) {
+      if (isOutOfRange) {
+        setSelectedCamId(null);
+        setCameras([]);
+        setStreamConnected(false);
+      }
+      return;
+    }
+
+    if (
+      nearestCamera.cam_id &&
+      (!selectedCamId || selectedCamId !== nearestCamera.cam_id)
+    ) {
       setSelectedCamId(nearestCamera.cam_id);
     }
 
@@ -251,15 +278,15 @@ export default function DashboardPage() {
       zone: nearestCamera.zone || prev.zone,
       lat: nearestCamera.lat ?? prev.lat,
       lon: nearestCamera.lon ?? prev.lon,
-      user_lat: coords?.lat ?? prev.user_lat,
-      user_lon: coords?.lon ?? prev.user_lon,
+      user_lat: coords.lat,
+      user_lon: coords.lon,
       distance_meters: nearestCamera.distance_meters ?? prev.distance_meters,
       resolution: "1920×1080",
     }));
 
     setStreamError(false);
     setStreamConnected(isOnline && !isSuspended);
-  }, [nearestCamera, coords, selectedCamId]);
+  }, [nearestCamera, coords, selectedCamId, isOutOfRange]);
 
   // Keep user coordinates updated in stats when location is acquired
   useEffect(() => {
@@ -272,16 +299,34 @@ export default function DashboardPage() {
     }
   }, [coords]);
 
-  // Passenger Heartbeat Loop: keeps the active cloud stream alive on Geo Server (30s reaper)
+  const activeCameraSummary = cameras.find((c) => c.cam_id === selectedCamId);
+  const activeStreamToken =
+    activeCameraSummary?.stream_token ||
+    (nearestCamera?.cam_id === selectedCamId
+      ? nearestCamera?.stream_token
+      : undefined);
+
+  // Passenger Heartbeat Loop: keeps the proximity-verified cloud stream alive on Geo Server (30s reaper)
   useEffect(() => {
-    if (!selectedCamId) return;
+    if (!selectedCamId || !coords) return;
 
     const sendHeartbeat = async () => {
       try {
-        await fetch(`/api/geo/cameras/${selectedCamId}/heartbeat`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
+        const params = new URLSearchParams({
+          lat: String(coords.lat),
+          lon: String(coords.lon),
+          radius_m: String(DEFAULT_GEO_RADIUS_METERS),
         });
+        if (activeStreamToken) {
+          params.set("token", activeStreamToken);
+        }
+        await fetch(
+          `/api/geo/cameras/${selectedCamId}/heartbeat?${params.toString()}`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+          }
+        );
       } catch {
         // ignore
       }
@@ -290,11 +335,16 @@ export default function DashboardPage() {
     sendHeartbeat();
     const interval = setInterval(sendHeartbeat, 10000);
     return () => clearInterval(interval);
-  }, [selectedCamId]);
+  }, [selectedCamId, coords, activeStreamToken]);
 
-  // If user enabled auto-start, automatically wake up camera once on dashboard load
+  // If user enabled auto-start and a nearby camera is matched, wake up camera once
   useEffect(() => {
-    if (autoStartCamera && !hasAutoEngagedRef.current && stats.is_suspended) {
+    if (
+      autoStartCamera &&
+      !hasAutoEngagedRef.current &&
+      selectedCamId &&
+      stats.is_suspended
+    ) {
       hasAutoEngagedRef.current = true;
       fetch(`${DEFAULT_BACKEND_URL}/camera/resume`, {
         method: "POST",
@@ -309,12 +359,13 @@ export default function DashboardPage() {
         })
         .catch(() => {});
     }
-  }, [autoStartCamera, stats.is_suspended, fetchTelemetry]);
+  }, [autoStartCamera, selectedCamId, stats.is_suspended, fetchTelemetry]);
 
   // Restart stream image on retry
   const handleRetry = () => {
     setStreamError(false);
     setStreamKey((prev) => prev + 1);
+    refreshNearestCamera();
     fetchTelemetry();
   };
 
@@ -391,10 +442,38 @@ export default function DashboardPage() {
     return `${mins.toString().padStart(2, "0")}m ${secs.toString().padStart(2, "0")}s`;
   };
 
-  // Stream URL: prefers cloud Geo Server relay /api/geo/cameras/{id}/stream, falls back to /video_feed
-  const streamSrc = selectedCamId
-    ? `/api/geo/cameras/${selectedCamId}/stream?t=${streamKey}`
-    : `${backendUrl}/video_feed?t=${streamKey}`;
+  // Determine geofence visibility state for the video feed
+  const geoStatus: "locating" | "denied" | "out_of_range" | "matched" =
+    permissionState === "denied" || permissionState === "unsupported"
+      ? "denied"
+      : !coords
+      ? "locating"
+      : selectedCamId
+      ? "matched"
+      : "out_of_range";
+
+  const geoMessage =
+    geoStatus === "denied"
+      ? locationError
+      : geoStatus === "out_of_range"
+      ? nearestError
+      : null;
+
+  // Stream URL: strictly proximity-gated via Geo Server with coordinates and token (no global/local fallback)
+  const streamSrc =
+    coords && selectedCamId
+      ? `/api/geo/cameras/${selectedCamId}/stream?lat=${encodeURIComponent(
+          String(coords.lat)
+        )}&lon=${encodeURIComponent(
+          String(coords.lon)
+        )}&radius_m=${encodeURIComponent(
+          String(DEFAULT_GEO_RADIUS_METERS)
+        )}${
+          activeStreamToken
+            ? `&token=${encodeURIComponent(activeStreamToken)}`
+            : ""
+        }&t=${streamKey}`
+      : undefined;
 
   return (
     <main className="relative h-screen max-h-screen w-full overflow-hidden bg-[#040508] text-white selection:bg-cyan-500/20 selection:text-white p-2.5 sm:p-3.5 lg:p-4 px-4 sm:px-6 lg:px-8 flex flex-col justify-between">
@@ -427,7 +506,13 @@ export default function DashboardPage() {
           onSelectCamera={handleSelectCamera}
           stats={stats}
           locationCoords={coords}
-          distanceMeters={nearestCamera?.distance_meters}
+          distanceMeters={
+            activeCameraSummary?.distance_meters ?? nearestCamera?.distance_meters
+          }
+          geoStatus={geoStatus}
+          geoMessage={geoMessage}
+          searchRadiusMeters={DEFAULT_GEO_RADIUS_METERS}
+          onRequestLocation={requestLocation}
           streamConnected={streamConnected}
           streamError={streamError}
           streamKey={streamKey}
@@ -441,12 +526,12 @@ export default function DashboardPage() {
             setStreamError(true);
             setStreamConnected(false);
           }}
-          onTogglePower={handleTogglePower}
+          onTogglePower={selectedCamId ? handleTogglePower : undefined}
           isPowerToggling={isPowerToggling}
           autoStartCamera={autoStartCamera}
           onToggleAutoStart={handleToggleAutoStart}
-          onToggleHeatmap={handleToggleHeatmap}
-          onToggleClusters={handleToggleClusters}
+          onToggleHeatmap={selectedCamId ? handleToggleHeatmap : undefined}
+          onToggleClusters={selectedCamId ? handleToggleClusters : undefined}
         />
 
         {/* BOTTOM ROW: RECTANGULAR BENTO GRID */}
@@ -462,7 +547,7 @@ export default function DashboardPage() {
           <CameraDetailsCard
             stats={stats}
             formatUptime={formatUptime}
-            onTogglePower={handleTogglePower}
+            onTogglePower={selectedCamId ? handleTogglePower : undefined}
             isPowerToggling={isPowerToggling}
             autoStartCamera={autoStartCamera}
             onToggleAutoStart={handleToggleAutoStart}

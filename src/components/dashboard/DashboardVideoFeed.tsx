@@ -29,6 +29,10 @@ export interface DashboardVideoFeedProps {
   className?: string;
   locationCoords?: { lat: number; lon: number } | null;
   distanceMeters?: number | null;
+  geoStatus?: "locating" | "denied" | "out_of_range" | "matched";
+  geoMessage?: string | null;
+  searchRadiusMeters?: number;
+  onRequestLocation?: () => void;
 }
 
 /**
@@ -61,8 +65,13 @@ export default function DashboardVideoFeed({
   className = "",
   locationCoords,
   distanceMeters,
+  geoStatus = "matched",
+  geoMessage,
+  searchRadiusMeters = 500,
+  onRequestLocation,
 }: DashboardVideoFeedProps) {
   const isSuspended = Boolean(stats.is_suspended || stats.status === "SUSPENDED");
+  const isMatched = geoStatus === "matched" && Boolean(streamSrc);
 
   return (
     <LiquidGlassCard
@@ -71,23 +80,78 @@ export default function DashboardVideoFeed({
     >
       {/* Video Player Display Area */}
       <div className="relative w-full h-full min-h-[200px] bg-black/20 flex items-center justify-center overflow-hidden">
-        {/* The Live MJPEG Stream (Hidden when suspended) */}
-        {/* eslint-disable-next-line @next/next/no-img-element */}
-        <img
-          key={streamKey}
-          src={streamSrc || `${backendUrl}/video_feed`}
-          alt=""
-          className={`h-full w-full object-contain transition-opacity duration-300 select-none pointer-events-none ${
-            streamConnected && !streamError && !isSuspended
-              ? "opacity-100"
-              : "opacity-0 hidden"
-          }`}
-          onLoad={onStreamLoad}
-          onError={onStreamError}
-        />
+        {/* The Live MJPEG Stream (Only mounted when proximity-matched and active) */}
+        {isMatched && streamSrc && (
+          /* eslint-disable-next-line @next/next/no-img-element */
+          <img
+            key={streamKey}
+            src={streamSrc}
+            alt=""
+            className={`h-full w-full object-contain transition-opacity duration-300 select-none pointer-events-none ${
+              streamConnected && !streamError && !isSuspended
+                ? "opacity-100"
+                : "opacity-0 hidden"
+            }`}
+            onLoad={onStreamLoad}
+            onError={onStreamError}
+          />
+        )}
+
+        {/* Location Required / Out-of-Geofence Overlay */}
+        {geoStatus !== "matched" && (
+          <div className="absolute inset-0 z-10 flex flex-col items-center justify-center p-4 text-center bg-black/55 backdrop-blur-md select-none">
+            <div className="relative mb-3.5 flex items-center justify-center">
+              <div className="relative flex h-16 w-16 items-center justify-center rounded-2xl border border-white/20 bg-white/[0.04] backdrop-blur-xl shadow-[inset_0_1px_1px_0_rgba(255,255,255,0.4),0_12px_32px_rgba(0,0,0,0.6)] p-2.5">
+                {/* eslint-disable-next-line @next/next/no-img-element */}
+                <img
+                  src="/logo.png"
+                  alt="Vigilo"
+                  className="h-full w-full object-contain filter drop-shadow-[0_2px_8px_rgba(0,0,0,0.7)] opacity-85"
+                />
+              </div>
+            </div>
+
+            <h3 className="text-base font-semibold tracking-tight text-white/95 font-sans">
+              {geoStatus === "denied"
+                ? "Location Access Required"
+                : geoStatus === "locating"
+                ? "Detecting Your Location..."
+                : "No Cameras Within Range"}
+            </h3>
+            <p className="mt-1 max-w-md text-xs text-white/60 leading-relaxed font-sans">
+              {geoStatus === "denied"
+                ? geoMessage ||
+                  "Camera feeds are restricted to nearby devices. Allow location access in your browser to view streams near you."
+                : geoStatus === "locating"
+                ? "Acquiring GPS coordinates to verify proximity to active public cameras."
+                : geoMessage ||
+                  `No active public cameras were found within ${searchRadiusMeters}m of your current location.`}
+            </p>
+
+            <div className="mt-4 flex flex-wrap items-center justify-center gap-2.5">
+              {geoStatus === "denied" && onRequestLocation ? (
+                <LiquidGlassButton
+                  onClick={onRequestLocation}
+                  size="sm"
+                  className="font-sans text-xs font-medium !px-4 !py-2"
+                >
+                  Enable Location Access
+                </LiquidGlassButton>
+              ) : (
+                <LiquidGlassButton
+                  onClick={onRetry}
+                  size="sm"
+                  className="font-sans text-xs font-medium !px-3.5 !py-1.5"
+                >
+                  Refresh Proximity Scan
+                </LiquidGlassButton>
+              )}
+            </div>
+          </div>
+        )}
 
         {/* Suspended State Overlay (Hardware released, CPU/GPU at 0%) */}
-        {isSuspended && (
+        {geoStatus === "matched" && isSuspended && (
           <div className="absolute inset-0 z-10 flex flex-col items-center justify-center p-4 text-center bg-black/45 backdrop-blur-md select-none">
             {/* Professional Vigilo Standby Emblem */}
             <div className="relative mb-3.5 flex items-center justify-center">
@@ -176,8 +240,8 @@ export default function DashboardVideoFeed({
           </div>
         )}
 
-        {/* Offline / Connecting State Overlay (Only when not suspended) */}
-        {!isSuspended && streamError && (
+        {/* Offline / Connecting State Overlay (Only when matched and not suspended) */}
+        {geoStatus === "matched" && !isSuspended && streamError && (
           <div className="absolute inset-0 z-10 flex flex-col items-center justify-center p-4 text-center bg-black/45 backdrop-blur-md select-none">
             {/* Professional Connection Emblem */}
             <div className="relative mb-3.5 flex items-center justify-center">
